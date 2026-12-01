@@ -1241,7 +1241,16 @@ will handle the live testing.
   (`messages.N.tool.content.str: Input should be a valid string`), so the
   `tool` message keeps its plain-string text and the images ride in the
   trailing user turn (deterministically ordered, emitted only when
-  images are present, so image-free requests stay byte-identical). Media-type resolution is sniff-first (JPEG/PNG/GIF/WEBP magic
+  images are present, so image-free requests stay byte-identical).
+  **Amended again (LiteLLM → Bedrock live failure)**: the trailing user
+  message is emitted after the *whole run* of consecutive `tool`
+  messages, not after each one — a proxy translating to Anthropic groups
+  only consecutive `tool` messages into the one `tool_result` user
+  message that must immediately follow the assistant's `tool_use`
+  blocks, so an interleaved image message splits the run and the model
+  rejects the request ("`tool_use` ids were found without `tool_result`
+  blocks immediately after"). One image message at the end of the run
+  carries the run's images in tool-result order. Media-type resolution is sniff-first (JPEG/PNG/GIF/WEBP magic
   bytes; the container formats HEIC/HEIF/AVIF share ISO-BMFF boxes with
   video formats so a byte sniff deliberately declines them), extension
   fallback (case-insensitive, `.jpeg` aliased), sniff wins over a wrong
