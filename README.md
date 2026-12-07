@@ -290,9 +290,19 @@ model never generates images).
   instead.
 - On the wire, a tool result's images ride with the result: OpenAI-
   compatible providers (DeepInfra, LiteLLM) get `image_url` data-URI
-  parts in a `user` message that directly follows the `tool` message
+  parts in a `user` message that follows the run of `tool` messages
   (their `tool`-message schema accepts only plain-string content),
   Anthropic gets `image` source blocks inside the `tool_result` block.
+  The image `user` message comes after the *whole run* of consecutive
+  `tool` messages, not after each one: a proxy that translates to
+  Anthropic (LiteLLM → Bedrock) groups only consecutive `tool` messages
+  into the one `user` message of `tool_result` blocks that must
+  immediately follow the assistant's `tool_use` blocks — an interleaved
+  image message splits the run and the model rejects the request with
+  "`tool_use` ids were found without `tool_result` blocks immediately
+  after" (observed live via LiteLLM → Bedrock, parallel `view-image`
+  calls). One message at the end of the run keeps every `tool` message
+  adjacent; its images are the run's images in tool-result order.
 - Session files record the image in full base64 so a replay reconstructs
   exactly what the model saw (a screenshot is ~300–400 KB encoded —
   expect large JSONL lines). `/md` exports an `_attached image_` note

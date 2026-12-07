@@ -23,19 +23,36 @@ pub type ReasoningPassback<'a> = &'a dyn Fn(&mut Map<String, Value>, &[ThinkingB
 /// ("messages.N.tool.content.str: Input should be a valid string", observed
 /// live against a DeepInfra vision model). The images instead ride in a
 /// *trailing `user` message* with `image_url` data-URI parts, emitted only
-/// when the tool result carries images (so every image-free request is
-/// byte-identical to the image-free shape) and deterministically ordered —
-/// directly after the `tool` message it belongs to — so replay reconstructs
-/// exactly what the model saw.
+/// when some tool result in the run carries images (so every image-free
+/// request is byte-identical to the image-free shape) and deterministically
+/// ordered — directly after the run of `tool` messages — so replay
+/// reconstructs exactly what the model saw.
+///
+/// The image message is emitted *after the whole run* of consecutive `tool`
+/// messages, not after each one: a provider that translates to Anthropic
+/// (LiteLLM → Bedrock) groups consecutive `tool` messages into the one
+/// `user` message of `tool_result` blocks that must immediately follow the
+/// assistant's `tool_use` blocks. An interleaved `user` image message
+/// splits the run and the model rejects the request ("`tool_use` ids were
+/// found without `tool_result` blocks immediately after", observed live).
+/// One message at the end of the run keeps every `tool` message adjacent.
 ///
 /// `reasoning` receives each assistant message that carries thinking blocks;
 /// a message with no blocks never calls it, so a blockless request stays
 /// byte-identical to the pre-M23 shape.
 pub fn openai_messages(messages: &[ChatMessage], reasoning: ReasoningPassback<'_>) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
+    let mut pending_images: Vec<ImagePart> = Vec::new();
+    let flush_images = |out: &mut Vec<Value>, pending: &mut Vec<ImagePart>| {
+        if !pending.is_empty() {
+            let images = std::mem::take(pending);
+            out.push(image_parts_user_message(&images));
+        }
+    };
     for m in messages {
         match m {
             ChatMessage::System { content } | ChatMessage::User { content } => {
+                flush_images(&mut out, &mut pending_images);
                 out.push(json!({ "role": role_name(m), "content": content }));
             }
             ChatMessage::Tool {
@@ -45,14 +62,15 @@ pub fn openai_messages(messages: &[ChatMessage], reasoning: ReasoningPassback<'_
             } => {
                 // `role: "tool"` takes only a plain string `content`
                 // (see the function doc); the text is the result, the
-                // images (if any) follow in a synthetic user turn.
+                // images (if any) ride in one user message after the
+                // whole run of consecutive `tool` messages.
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
                     "content": content,
                 }));
-                if let Some(images) = images.as_deref().filter(|imgs| !imgs.is_empty()) {
-                    out.push(image_parts_user_message(images));
+                if let Some(images) = images.as_deref() {
+                    pending_images.extend(images.iter().cloned());
                 }
             }
             ChatMessage::Assistant {
@@ -60,6 +78,7 @@ pub fn openai_messages(messages: &[ChatMessage], reasoning: ReasoningPassback<'_
                 tool_calls,
                 thinking,
             } => {
+                flush_images(&mut out, &mut pending_images);
                 let mut msg = json!({ "role": "assistant" });
                 let obj = msg.as_object_mut().expect("object literal");
                 if !content.is_empty() {
@@ -93,6 +112,7 @@ pub fn openai_messages(messages: &[ChatMessage], reasoning: ReasoningPassback<'_
             }
         }
     }
+    flush_images(&mut out, &mut pending_images);
     out
 }
 
@@ -231,6 +251,92 @@ mod tests {
     fn a_tool_result_without_images_adds_no_user_message() {
         let messages = vec![ChatMessage::tool("call_1", "plain")];
         assert_eq!(openai_messages(&messages, &no_reasoning()).len(), 1);
+    }
+
+    #[test]
+    fn parallel_tool_results_share_one_trailing_image_message() {
+        // Two image-bearing tool results from one assistant turn's parallel
+        // calls: the `tool` messages must stay adjacent (a provider
+        // translating to Anthropic groups consecutive `tool` messages into
+        // the one user message of `tool_result` blocks that must follow the
+        // assistant's `tool_use` blocks), so their images ride in a single
+        // user message after the whole run, in tool-result order.
+        let image = |data: &str| ImagePart {
+            media_type: MediaType::Png,
+            data_base64: data.into(),
+        };
+        let messages = vec![
+            ChatMessage::Assistant {
+                content: String::new(),
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: "call_1".into(),
+                        name: "view-image".into(),
+                        arguments: json!({"path": "a.png"}),
+                    },
+                    ToolCall {
+                        id: "call_2".into(),
+                        name: "view-image".into(),
+                        arguments: json!({"path": "b.png"}),
+                    },
+                ]),
+                thinking: None,
+            },
+            ChatMessage::Tool {
+                tool_call_id: "call_1".into(),
+                content: "125 kb".into(),
+                images: Some(vec![image("QUJD")]),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "call_2".into(),
+                content: "153 kb".into(),
+                images: Some(vec![image("REVG")]),
+            },
+        ];
+        let out = openai_messages(&messages, &no_reasoning());
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out[1],
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "125 kb"})
+        );
+        assert_eq!(
+            out[2],
+            json!({"role": "tool", "tool_call_id": "call_2", "content": "153 kb"})
+        );
+        assert_eq!(
+            out[3],
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,REVG"}},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_tool_run_with_images_flushes_before_a_later_non_tool_message() {
+        // The pending image message is emitted as soon as the run of
+        // consecutive `tool` messages ends — here at the following user
+        // message — never reordered across other messages.
+        let messages = vec![
+            ChatMessage::Tool {
+                tool_call_id: "call_1".into(),
+                content: "screenshot".into(),
+                images: Some(vec![ImagePart {
+                    media_type: MediaType::Png,
+                    data_base64: "QUJD".into(),
+                }]),
+            },
+            ChatMessage::user("thanks"),
+        ];
+        let out = openai_messages(&messages, &no_reasoning());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["role"], "tool");
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[1]["content"][0]["type"], "image_url");
+        assert_eq!(out[2], json!({"role": "user", "content": "thanks"}));
     }
 
     #[test]
