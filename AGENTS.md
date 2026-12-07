@@ -2,7 +2,7 @@
 
 The clanky project is in `/work`.
 
-You do not have `git` available. You are working in an Alpine Linux container with the following packages installed: 
+You are working in an Alpine Linux container with the following packages installed: 
 
 - bash
 - python3
@@ -10,6 +10,7 @@ You do not have `git` available. You are working in an Alpine Linux container wi
 - lynx
 - curl
 - jq
+- git
 - sed  # gnu
 - gawk # gnu
 - grep # gnu
@@ -17,7 +18,7 @@ You do not have `git` available. You are working in an Alpine Linux container wi
 - cargo
 - rust-clippy
 - rustfmt
-- coreutils
+- coreutils # gnu `kill` is at /usr/local/bin/kill
 - procps
 - strace
 - psmisc

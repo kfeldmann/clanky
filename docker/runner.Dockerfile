@@ -7,7 +7,7 @@
 # /usr/local/bin, which is on PATH, so
 # Clanky's PATH-based plugin discovery finds the providers with zero
 # configuration (M8).
-FROM alpine:3.24
+FROM alpine:3.25
 
 ARG EXTRA_PACKAGES=""
 ARG EXTRA_COMMANDS=""
