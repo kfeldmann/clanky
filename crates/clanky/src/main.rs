@@ -30,6 +30,11 @@ use clanky::turn::{self, TurnEvent};
 /// Exit code for runtime errors (clap already exits with 2 on usage errors).
 const EXIT_ERROR: u8 = 1;
 
+/// How long a SIGTERM-cancelled run gets to stop its turn — the bash tool
+/// polling the stop flag and TERM/KILLing the command's process group, and
+/// the session flush — before the process terminates anyway.
+const TERM_GRACE: Duration = Duration::from_secs(3);
+
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     match run(&cli) {
@@ -159,7 +164,7 @@ fn run_pipe(
     // the session drops (stdin EOF per spec §1).
     let mut provider_session = provider::create(&provider_name)?;
     let default_model = provider_session.default_model().map(str::to_string);
-    let config = turn::TurnConfig::from_settings(settings, default_model.as_deref());
+    let mut config = turn::TurnConfig::from_settings(settings, default_model.as_deref());
 
     // The session's effective settings (M18): the merged values this
     // turn runs with — the plugin's advertised default fills in for an
@@ -264,6 +269,39 @@ fn run_pipe(
             armed.store(true, Ordering::Relaxed);
         })?;
 
+    // SIGTERM is how a launcher cancels a job from outside — notably
+    // clanky-subagents' per-job timeout, which signals the job's whole
+    // process group. Stopping the turn is what tears down a running bash
+    // command: the tool gives every command its own process group (so a
+    // deadline or a stop can kill the tree without killing clanky), which
+    // also puts it out of reach of a signal sent to clanky's own group.
+    // The stop token reaches it.
+    //
+    // The watcher thread also bounds how long a stuck turn can ignore
+    // SIGTERM: after `TERM_GRACE` the process dies by SIGTERM regardless.
+    let interrupt = turn::Interrupt::new();
+    interrupt.attach(provider_session.cancel_handle());
+    config.interrupt = Some(interrupt.clone());
+    let terminated = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&terminated))?;
+    let term = Arc::clone(&terminated);
+    let term_interrupt = interrupt.clone();
+    std::thread::Builder::new()
+        .name("clanky-terminate".into())
+        .spawn(move || {
+            while !term.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            term_interrupt.request_stop();
+            // The turn unwinds on its own: a running bash tool polls the
+            // stop flag and kills its process group, the partial round is
+            // flushed and the session closed. Give that a bounded grace,
+            // then terminate anyway — SIGTERM must not be ignorable just
+            // because a turn is stuck somewhere that does not poll.
+            std::thread::sleep(TERM_GRACE);
+            die_by_sigterm();
+        })?;
+
     let mut sink = PrintSink::new(quiet);
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -316,10 +354,36 @@ fn run_pipe(
     // turn stopped rather than repeating the symptom.
     if let Some(fail) = sink.write_failed() {
         recorder.record_done(&mut errors, &Err(write_failure(fail)));
+        if terminated.load(Ordering::Relaxed) {
+            terminate(provider_session);
+        }
         return Err(write_failure(fail));
     }
     recorder.record_done(&mut errors, &result);
+    if terminated.load(Ordering::Relaxed) {
+        terminate(provider_session);
+    }
     result.map(|_| ())
+}
+
+/// End a SIGTERM-cancelled run: kill the provider plugin (the job is over;
+/// the turn already unwound and its tool group is gone), then die by
+/// SIGTERM the way an unhandled SIGTERM would, so the wait status reports
+/// the signal (exit 143 to a shell, `killed by signal 15 (Term)` to
+/// clanky-subagents) rather than a normal exit.
+fn terminate(provider_session: provider::ProviderSession) -> ! {
+    provider_session.cancel_handle().kill();
+    drop(provider_session);
+    die_by_sigterm()
+}
+
+/// Die the way an unhandled SIGTERM would: restore the default action and
+/// re-raise it.
+fn die_by_sigterm() -> ! {
+    let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTERM);
+    // `emulate_default_handler` terminates the process for a terminating
+    // signal; if it ever returned, aborting still avoids a success exit.
+    std::process::abort()
 }
 
 /// The one actionable error for a dead response channel: which stream

@@ -231,6 +231,11 @@ the partial output and the reason, and can react to it. The calls of that
 round that had not started yet never run; each still gets a result saying
 so, so the conversation stays valid.
 
+A `clanky` process cancelled from outside with `SIGTERM` — a timed-out
+`clanky-subagents` job, a `kill` — stops a running command the same way
+before exiting: the command's whole process group is TERM/KILLed, so
+nothing it started keeps modifying the workspace after clanky is gone.
+
 ### The `edit` tool
 
 The `edit` tool replaces a literal substring in an existing file. The model
@@ -1228,8 +1233,10 @@ Input:
 - `defaults` (optional): any of the same fields, applied to jobs that don't
   set them (job-level wins per field).
 - `max_parallel` (optional): defaults to all jobs at once.
-- `timeout_secs` (optional): per-job timeout; a timed-out job's whole
-  process group is killed and its partial output kept. No default.
+- `timeout_secs` (optional): per-job timeout. A timed-out job is sent TERM
+  and given a short grace to stop its own running tool (the bash tool's
+  command group) before its whole process group is killed; its partial
+  output is kept. No default.
 
 Output: one JSON object on stdout, jobs in **input order**:
 

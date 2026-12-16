@@ -27,6 +27,19 @@ case "$instr" in
   # job is finished, but the pipes are not closed, so an unbounded capture
   # join would hang the batch on a job that already exited.
   *leavehelper*) sleep 60 & echo "left a helper"; exit 0 ;;
+  # A job that cleans up on TERM the way clanky does: it runs a helper in
+  # its own session/process group (like the bash tool) that would write a
+  # marker after a delay, and only its TERM trap kills that group. The
+  # runner must give the job a grace after TERM before SIGKILLing it —
+  # killing at once leaves the helper running.
+  *cleanup*)
+    marker=${instr#cleanup }
+    setsid sh -c "sleep 2; echo hit > '$marker'" &
+    helper=$!
+    trap 'sleep 0.2; kill -TERM -$helper; kill -KILL -$helper; exit 143' TERM
+    echo started
+    while :; do sleep 1; done
+    ;;
 esac
 "#;
 
@@ -315,6 +328,33 @@ fn timeout_is_not_extended_by_a_pipe_holding_grandchild() {
     assert!(
         elapsed < std::time::Duration::from_secs(20),
         "job ran past its timeout: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_timed_out_job_gets_a_grace_to_clean_up_its_own_child_group() {
+    // Finding: the bash tool gives every command its own process group, so
+    // the job group's TERM never reaches it. clanky's TERM handler stops the
+    // turn and kills that group; the runner must let the job run that
+    // handler before SIGKILLing it, or the tool group survives the timeout.
+    // The stub models the same shape: its helper runs in its own
+    // session/group and only the stub's TERM trap kills it.
+    let bin = setup();
+    let marker = bin.join("cleanup-marker");
+    let input = format!(
+        r#"{{"timeout_secs":1,"jobs":[{{"id":"a","instruction":"cleanup {}"}}]}}"#,
+        marker.display()
+    );
+    let out = run(&bin, &input);
+    assert!(out.status.success());
+    let v = jobs_of(&out);
+    assert_eq!(v["jobs"][0]["error"].as_str().unwrap(), "timeout after 1s");
+    // Wait past when the helper would have written the marker.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert!(
+        !marker.exists(),
+        "the job's own child group outlived the timeout: {}",
+        marker.display()
     );
 }
 

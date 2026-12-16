@@ -402,6 +402,93 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A plugin whose first chat asks for a long-running `bash` tool call: the
+/// command records that it started, sleeps, then writes a marker. Used to
+/// check that a SIGTERM-cancelled run kills the command's own process
+/// group before clanky exits.
+#[cfg(unix)]
+const SLOW_TOOL_PLUGIN: &str = r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"hello"'*)
+      printf '%s\n' '{"type":"hello","protocolVersion":2,"name":"slow-tool","capabilities":{"tools":true,"listModels":true},"defaultModel":"slow/tiny"}'
+      ;;
+    *'"listModels"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"type":"models","id":%s,"models":[{"id":"slow/tiny"}]}\n' "$id"
+      ;;
+    *'"chat"'*)
+      n=$((n+1))
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      if [ "$n" -eq 1 ]; then
+        printf '{"type":"chunk","requestId":%s,"payload":{"kind":"toolCallStart","index":0,"id":"call_1","name":"bash"}}\n' "$id"
+        printf '{"type":"chunk","requestId":%s,"payload":{"kind":"toolCallArgs","index":0,"argsChunk":"{\\"command\\":\\"echo started > started; sleep 2; echo hit > marker\\"}"}}\n' "$id"
+        printf '{"type":"done","requestId":%s,"finishReason":"toolCalls"}\n' "$id"
+      else
+        printf '{"type":"chunk","requestId":%s,"payload":{"kind":"text","text":"done"}}\n' "$id"
+        printf '{"type":"done","requestId":%s,"finishReason":"stop"}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+
+#[test]
+#[cfg(unix)]
+fn sigterm_kills_the_running_bash_tool_group() {
+    // Finding: a timed-out subagent job is cancelled by a signal to its
+    // process group, but the bash tool puts every command in its own
+    // process group — so the command kept running and modified the
+    // workspace after the job (and the runner) had exited. SIGTERM must
+    // stop the turn, which kills the tool's group, before clanky exits.
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use wait_timeout::ChildExt as _;
+
+    let dir = plugin_dir("slow-tool", SLOW_TOOL_PLUGIN);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clanky"))
+        .args(["--provider", "slow-tool", "-p", "--no-session", "go"])
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("PATH", path_with(&dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("run clanky");
+    // Wait until the bash command is actually running (its first act is to
+    // leave `started` behind, then sleep before writing `marker`).
+    let started = dir.join("started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the bash command never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Cancel the job the way clanky-subagents' timeout does: TERM to the
+    // job's whole process group.
+    rustix::process::kill_process_group(
+        rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
+        rustix::process::Signal::Term,
+    )
+    .expect("signal the job group");
+    let status = child
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait for clanky")
+        .expect("clanky did not exit after SIGTERM");
+    assert_eq!(status.signal(), Some(15), "died by SIGTERM: {status:?}");
+    // Wait past the command's sleep: if the tool group survived, the marker
+    // would appear now.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        !dir.join("marker").exists(),
+        "the bash command outlived the cancelled job"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn a_closed_stdout_aborts_the_turn_with_a_nonzero_exit() {
     // Finding 18: `clanky -p … | head -1` closes the response channel

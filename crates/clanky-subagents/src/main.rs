@@ -156,6 +156,18 @@ fn capture_tail<R: Read>(mut reader: R) -> std::io::Result<String> {
 /// killed).
 const JOIN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a timed-out job gets to handle TERM before the hard kill.
+///
+/// A signal to the job's process group does not reach a running `bash`
+/// tool command: the tool puts every command in its own process group so a
+/// deadline or a stop can kill the whole tree without killing clanky.
+/// clanky's SIGTERM handler stops the turn, which kills that group too —
+/// but only if it is given the time to run. SIGKILLing the job the moment
+/// TERM is sent would leave the tool group running, modifying the
+/// workspace after the timeout was reported.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(5);
+
 /// How long the readers may take to observe EOF after a pipe-holding group
 /// was sent TERM, before it is escalated to KILL.
 #[cfg(unix)]
@@ -418,15 +430,42 @@ fn run_job(job: &Job, defaults: &Options, timeout: Option<Duration>) -> JobResul
         // group (set at spawn) makes everyone hit EOF. A failure is not
         // silently dropped: it surfaces in the result (and bounds the
         // capture-thread joins below).
+        //
+        // TERM first, then a bounded grace before the hard kill: the job's
+        // own TERM handler stops the turn and kills the process group of
+        // the tool it is running (the bash tool gives every command its
+        // own group, out of the job group's reach), and it needs a moment
+        // to do that. SIGKILLing the job immediately would leave the tool
+        // group running — a timed-out subagent still modifying the
+        // workspace after the runner returned.
         #[cfg(unix)]
         {
             let pgid = child.id();
             if let Err(e) = killpg_if_alive(pgid, rustix::process::Signal::Term) {
                 kill_note = Some(format!("process-group kill: {e}"));
             }
+            let exited = match child.wait_timeout(TERM_GRACE) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(e) => {
+                    kill_note = Some(format!("wait after TERM: {e}"));
+                    false
+                }
+            };
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // Whatever is left of the job's group once the job itself is
+            // gone (a provider plugin that ignored TERM): nothing of the
+            // job may outlive the timeout.
+            let _ = killpg_if_alive(pgid, rustix::process::Signal::Kill);
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
     // The joins are bounded on every path: the direct child exiting does not
     // mean the pipes are closed — a backgrounded helper it left behind still

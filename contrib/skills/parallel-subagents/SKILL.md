@@ -44,7 +44,7 @@ JSON
 | `jobs` (required) | Array of `{ "id", "instruction", ...overrides }`; ids are your own labels, must be unique |
 | `defaults` | Option overrides applied to every job that doesn't set them (e.g. `{ "model": "...", "thinking": "off" }`) |
 | `max_parallel` | Concurrency cap; defaults to all jobs at once |
-| `timeout_secs` | Per-job timeout (kills the job's process group); no default |
+| `timeout_secs` | Per-job timeout (TERM with a short grace, then the job's process group is killed); no default |
 
 Optional per-job overrides (and in `defaults`), passed to the subagent's clanky
 command line verbatim: `provider`, `model`, `thinking`, `sampling` (string,

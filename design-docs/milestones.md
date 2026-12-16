@@ -628,6 +628,21 @@ real tenant.
      that escaped the group (`setsid`) is detached, and its stream is then
      reported as lost rather than as empty. Mirrors the bash tool's
      `join_with_deadline`.
+   - Fix (a timed-out job's running bash command outlived it): the bash tool
+     puts every command in its own process group (so a deadline can kill the
+     tree without killing clanky), which put it out of reach of the
+     job-group signal the runner sends on timeout — clanky died, the tool
+     group kept running, and a timed-out subagent could still modify the
+     workspace after the runner returned. Pipe mode now handles SIGTERM: it
+     stops the turn through the `Interrupt` token (the bash tool polls it
+     and TERM/KILLs its process group), flushes the session, and dies by
+     SIGTERM (status 143, so the signal is still reported as a signal death);
+     a watcher thread bounds a stuck turn with a 3 s `TERM_GRACE`. The runner
+     sends TERM, waits up to a 5 s `TERM_GRACE` for the job to exit before
+     the hard kill, and then KILLs whatever is left of the job's group —
+     SIGKILLing immediately after TERM would leave the tool group running.
+     Tests: `sigterm_kills_the_running_bash_tool_group` (clanky) and
+     `a_timed_out_job_gets_a_grace_to_clean_up_its_own_child_group` (runner).
 
 ## ✔ M14 — Unified sessions: print mode records, `--no-session`, `--resume` everywhere
 Session recording has so far been a TUI feature only (it was specified in M4
