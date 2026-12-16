@@ -77,6 +77,21 @@ impl ProcessOptions {
     }
 }
 
+/// One item on the transport's event channel.
+///
+/// The cancel path shares the channel with the stdout reader so that arming
+/// the deadline wakes a `next_message` already blocked waiting for output:
+/// a stalled plugin that never answers `cancel` sends nothing, and the
+/// fallback must still fire on time (spec §7).
+enum TransportEvent {
+    Message(Result<Message, Error>),
+    /// A `cancel` armed the kill deadline; the waiter must re-read it.
+    CancelArmed,
+    /// The reader reached EOF. Explicit because `Shared` holds a sender, so
+    /// dropping the reader's sender no longer disconnects the channel.
+    Eof,
+}
+
 /// State shared between the transport and any [`CancelHandle`]s.
 struct Shared {
     command: String,
@@ -86,6 +101,9 @@ struct Shared {
     /// Set by a `cancel`: while set, the response iterator uses a timeout and
     /// kills the process when it expires (spec §7).
     cancel_deadline: Mutex<Option<Instant>>,
+    /// The event channel, kept here so [`Shared::request_cancel`] can wake a
+    /// blocked receive with [`TransportEvent::CancelArmed`].
+    events: mpsc::Sender<TransportEvent>,
     /// Set when the process is known dead (crash or kill): later writes fail
     /// fast instead of hanging on a broken pipe.
     dead: AtomicBool,
@@ -123,6 +141,10 @@ impl Shared {
             .cancel_deadline
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + CANCEL_TIMEOUT);
+        // Wake a `next_message` that is already blocked in `recv()` with no
+        // deadline: without this the deadline would only be noticed when the
+        // plugin next speaks, so a stalled provider could hold Esc forever.
+        let _ = self.events.send(TransportEvent::CancelArmed);
         Ok(())
     }
 
@@ -222,7 +244,7 @@ impl CancelHandle {
 /// A running plugin process plus its stdout reader channel and stderr drain.
 pub struct ProcessTransport {
     shared: Arc<Shared>,
-    rx: Receiver<Result<Message, Error>>,
+    rx: Receiver<TransportEvent>,
     stderr_thread: Option<JoinHandle<()>>,
 }
 
@@ -257,7 +279,8 @@ impl ProcessTransport {
             .take()
             .ok_or_else(|| Error::Protocol("plugin stderr was not captured".into()))?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<TransportEvent>();
+        let reader_tx = tx.clone();
         thread::Builder::new()
             .name("clanky-plugin-stdout".into())
             .spawn(move || {
@@ -271,8 +294,8 @@ impl ProcessTransport {
                         // Unknown message types are ignored (spec §9).
                         Ok(None) => {}
                         Ok(Some(msg)) => {
-                            if tx.send(Ok(msg)).is_err() {
-                                break;
+                            if reader_tx.send(TransportEvent::Message(Ok(msg))).is_err() {
+                                return;
                             }
                         }
                         // Malformed lines are ignored, not fatal (spec §9:
@@ -285,7 +308,9 @@ impl ProcessTransport {
                         Err(_) => {}
                     }
                 }
-                // Dropping `tx` here signals EOF / exit to the iterator.
+                // EOF / exit. Explicit because `Shared` keeps a sender alive,
+                // so dropping this one no longer disconnects the channel.
+                let _ = reader_tx.send(TransportEvent::Eof);
             })
             .map_err(Error::Io)?;
 
@@ -301,6 +326,7 @@ impl ProcessTransport {
                 child: Mutex::new(child),
                 stdin: Mutex::new(Some(stdin)),
                 cancel_deadline: Mutex::new(None),
+                events: tx,
                 dead: AtomicBool::new(false),
                 log_path: options.log_path,
             }),
@@ -343,31 +369,37 @@ impl ProcessTransport {
 
     /// Wait for the next message, honoring the cancel fallback.
     fn next_message(&mut self) -> Option<Result<Message, Error>> {
-        if self.shared.dead.load(Ordering::SeqCst) {
-            return Some(Err(self.shared.died_error("process is not running")));
-        }
-        let timeout = self
-            .shared
-            .cancel_deadline()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let received = match timeout {
-            Some(timeout) => self.rx.recv_timeout(timeout),
-            None => match self.rx.recv() {
-                Ok(msg) => Ok(msg),
-                Err(_) => Err(RecvTimeoutError::Disconnected),
-            },
-        };
-        match received {
-            Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => {
-                // Spec §7: cancel is advisory; kill when it is ignored.
-                self.shared.kill();
-                Some(Err(self.shared.died_error("did not answer cancel")))
+        loop {
+            if self.shared.dead.load(Ordering::SeqCst) {
+                return Some(Err(self.shared.died_error("process is not running")));
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                // stdout hit EOF: the process exited.
-                self.shared.dead.store(true, Ordering::SeqCst);
-                Some(Err(self.shared.died_error("exited unexpectedly")))
+            let timeout = self
+                .shared
+                .cancel_deadline()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let received = match timeout {
+                Some(timeout) => self.rx.recv_timeout(timeout),
+                None => match self.rx.recv() {
+                    Ok(event) => Ok(event),
+                    Err(_) => Err(RecvTimeoutError::Disconnected),
+                },
+            };
+            match received {
+                Ok(TransportEvent::Message(msg)) => return Some(msg),
+                // The deadline was armed while we were waiting: re-read it
+                // and wait the rest of the way out (a message already queued
+                // is still delivered first).
+                Ok(TransportEvent::CancelArmed) => continue,
+                Ok(TransportEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                    // stdout hit EOF: the process exited.
+                    self.shared.dead.store(true, Ordering::SeqCst);
+                    return Some(Err(self.shared.died_error("exited unexpectedly")));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Spec §7: cancel is advisory; kill when it is ignored.
+                    self.shared.kill();
+                    return Some(Err(self.shared.died_error("did not answer cancel")));
+                }
             }
         }
     }
@@ -516,11 +548,13 @@ mod tests {
     /// like a plugin that died.
     fn shared_with_closed_stdin() -> Shared {
         let child = Command::new("true").spawn().expect("spawn `true`");
+        let (events, _rx) = mpsc::channel();
         Shared {
             command: "fake".into(),
             child: Mutex::new(child),
             stdin: Mutex::new(None),
             cancel_deadline: Mutex::new(None),
+            events,
             dead: AtomicBool::new(false),
             log_path: None,
         }
@@ -603,11 +637,13 @@ mod tests {
             .spawn()
             .expect("spawn `cat`");
         let stdin = child.stdin.take().expect("stdin piped");
+        let (events, _rx) = mpsc::channel();
         let shared = Shared {
             command: "fake".into(),
             child: Mutex::new(child),
             stdin: Mutex::new(Some(stdin)),
             cancel_deadline: Mutex::new(None),
+            events,
             dead: AtomicBool::new(false),
             log_path: None,
         };

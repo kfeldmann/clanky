@@ -310,6 +310,56 @@ on_cancel() {{ :; }}
 }
 
 #[test]
+fn cancel_while_next_message_is_blocked_arms_the_kill_fallback() {
+    // Finding: `next_message` read the cancel deadline once and then blocked
+    // in an unbounded `recv()` when none was armed yet. A cancel from another
+    // thread set the deadline but did not wake that receive, so a stalled
+    // plugin could hold Esc indefinitely — the two-second fallback only ran
+    // when the plugin next sent something.
+    let mut transport = spawn(
+        "stalled",
+        &format!(
+            r#"
+on_chat() {{
+  printf '{{"type":"chunk","requestId":%s,"payload":{{"kind":"text","text":"first"}}}}\n' "$1"
+  # Stall with no more output and never read stdin: `exec` keeps stdout open.
+  exec sleep 8
+}}
+on_cancel() {{ :; }}
+{LOOP}
+"#
+        ),
+    );
+
+    let mut sink = |_: ChunkPayload| {};
+    let cancel = transport.cancel_handle();
+    let mut responses = transport.send(chat(1), &mut sink).unwrap();
+    let first = responses.next().unwrap().unwrap();
+    assert!(matches!(first, Message::Chunk { .. }), "{first:?}");
+
+    // Arm the cancel only after the next `next_message` is already blocked
+    // waiting for output that will never arrive.
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.cancel(1).unwrap();
+    });
+    let waiting = Instant::now();
+    let err = responses.next().unwrap().unwrap_err();
+    let elapsed = waiting.elapsed();
+    cancel_thread.join().unwrap();
+    match err {
+        Error::ProcessDied { message } => {
+            assert!(message.contains("did not answer cancel"), "{message}");
+        }
+        other => panic!("expected ProcessDied, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the 2-second cancel fallback must fire while the receive is blocked; took {elapsed:?}"
+    );
+}
+
+#[test]
 fn a_malformed_line_from_a_live_plugin_is_skipped_not_fatal() {
     // One glitchy line mid-stream must not abort the turn (it used to
     // surface as a terminal `Err`, ending the request). The plugin stays

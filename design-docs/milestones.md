@@ -1623,6 +1623,17 @@ As built:
   `cancel` (stops at the next chunk, partial text kept) and one that ignores
   it (the 2-second kill fallback ends the turn cancelled instead of
   surfacing an error).
+- Later fix (code review): Esc could wait indefinitely for a stalled plugin.
+  `ProcessTransport::next_message` read the cancel deadline once and then
+  blocked in an unbounded `recv()` when none was armed yet, so a cancel sent
+  from another thread set the deadline without waking that receive. The
+  transport's event channel now carries a wake event from `request_cancel`
+  (plus an explicit EOF event, since the shared sender keeps the channel
+  connected), so `next_message` re-reads the deadline and the 2-second kill
+  fallback fires even when the plugin sends nothing more. Tests:
+  `cancel_while_next_message_is_blocked_arms_the_kill_fallback` (protocol)
+  and the deaf-plugin `esc_stops_a_plugin_that_ignores_the_cancel` now
+  requests the stop while the client is blocked waiting.
 
 ## ✔ M23 — Thinking passback: send reasoning back to the model
 

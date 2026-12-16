@@ -372,7 +372,10 @@ fn esc_stops_a_real_plugin_and_keeps_what_streamed() {
 fn esc_stops_a_plugin_that_ignores_the_cancel() {
     // The fallback: a plugin that never reads `cancel` is killed by the
     // client's cancel deadline (spec §7), and the resulting death ends the
-    // turn cancelled instead of surfacing an error.
+    // turn cancelled instead of surfacing an error. The stop is requested
+    // from another thread while the client is already blocked waiting for
+    // the next message (the real Esc timing), so the deadline has to wake
+    // that receive — the plugin sends nothing more.
     if !python3_available() {
         eprintln!("skipping: python3 not available");
         return;
@@ -393,7 +396,7 @@ for line in sys.stdin:
         continue
     print(json.dumps({"type": "chunk", "requestId": 1,
                       "payload": {"kind": "text", "text": "stuck"}}), flush=True)
-    time.sleep(60)
+    time.sleep(10)
 "#,
     )
     .unwrap();
@@ -420,6 +423,9 @@ for line in sys.stdin:
         thinking_passback: None,
     };
     let mut messages = vec![ChatMessage::user("talk")];
+    let stop_interrupt = interrupt.clone();
+    let mut stopping = false;
+    let mut stopper = None;
     let started = std::time::Instant::now();
     let output = run_turn_with(
         &mut client,
@@ -427,16 +433,26 @@ for line in sys.stdin:
         &mut messages,
         &config,
         &mut |event| {
-            if matches!(event, TurnEvent::Text { .. }) {
-                interrupt.request_stop();
+            if matches!(event, TurnEvent::Text { .. }) && !stopping {
+                stopping = true;
+                let interrupt = stop_interrupt.clone();
+                stopper = Some(std::thread::spawn(move || {
+                    // Let the turn loop block in the next receive first,
+                    // the way it does when Esc is pressed between chunks.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    interrupt.request_stop();
+                }));
             }
         },
     )
     .expect("a kill after an ignored cancel ends the turn cancelled");
+    if let Some(handle) = stopper {
+        handle.join().unwrap();
+    }
     assert_eq!(output.finish_reason, FinishReason::Cancelled);
     assert_eq!(output.text, "stuck");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < std::time::Duration::from_secs(5),
         "the 2-second kill fallback ended it, took {:?}",
         started.elapsed()
     );
