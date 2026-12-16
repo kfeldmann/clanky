@@ -480,6 +480,22 @@ real tenant.
   was already racy against any new cache test), and the mock backend can
   now reject named bearer tokens to model the server's 401.
 
+  Later fix (code review): credentials were written with `std::fs::write`
+  and only then `chmod`ed to `0600`, leaving a fresh file at the umask
+  default (`0666` with umask `022`) — readable by other users who can
+  traverse the directory — until the `chmod` ran. `store_at` now writes
+  the JSON to a sibling temporary file created owner-only at creation
+  (`OpenOptions::mode(0o600)` + `create_new`), then renames it over
+  `credentials.json`; a failed write removes the temp file and leaves any
+  existing store untouched. The temp file is a sibling in the destination's
+  own directory (`temp_path`), never `/tmp`: `rename` is only atomic within
+  one filesystem, and the usual deployment runs the plugin in a container
+  with `~/.clanky` bind-mounted from the host, where a `/tmp` temp file
+  would be on a different filesystem and the rename would fail with
+  `EXDEV`. Tests: `credentials_roundtrip_through_disk`,
+  `store_at_replaces_an_existing_file_with_owner_only_mode`,
+  `the_temporary_file_is_a_sibling_of_the_destination`.
+
 ### ✔ M12 — Refinements, Bug Fixes
 1. [x] Add support for ctl+u in the input field (clear from cursor to beginning of line)
 2. [x] Print-mode (-p) output changes

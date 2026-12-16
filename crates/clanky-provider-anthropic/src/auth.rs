@@ -13,6 +13,7 @@
 //! `expires_at` is epoch milliseconds with a 5-minute skew subtracted (Pi's
 //! convention), so "not expired" means " comfortably refreshable".
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,29 +70,109 @@ pub fn store(credentials: &Credentials) -> Result<(), std::io::Error> {
 }
 
 /// Write to an explicit path (testable form of [`store`]).
+///
+/// The JSON goes to a sibling temporary file created owner-only (0600 on
+/// unix), which is then renamed over `path`. Creating the file at 0600
+/// avoids the window a write-then-`chmod` sequence leaves open: the file is
+/// born with the umask's default mode, readable by other users who can
+/// traverse the directory, until the `chmod` runs (20261214 code review,
+/// finding 5). The rename also means a failed write leaves any existing
+/// store untouched.
+///
+/// The temporary file is a *sibling* in the destination's own directory
+/// (`temp_path`), never somewhere like `/tmp`: `rename` is only atomic
+/// (and only succeeds) within one filesystem, and the usual deployment runs
+/// this plugin in a container with `~/.clanky` bind-mounted from the host —
+/// a `/tmp` temp file would live on the container's own filesystem and the
+/// rename would fail with `EXDEV`. Same directory means same filesystem,
+/// mount or no mount.
 pub fn store_at(path: &Path, credentials: &Credentials) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let json = serde_json::to_string_pretty(credentials)
         .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-    std::fs::write(path, json)?;
-    restrict_permissions(path)?;
+    let tmp = write_temp_file(path, json.as_bytes())?;
+    if let Err(err) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
-/// Restrict an existing file to user-only (best effort on non-unix).
-fn restrict_permissions(path: &Path) -> Result<(), std::io::Error> {
+/// How many distinct temporary names to try before giving up.
+const TEMP_NAME_ATTEMPTS: u32 = 8;
+
+/// Path of the temporary file for `path`, attempt number `attempt`.
+///
+/// Always a sibling of `path` (same parent directory), so the rename in
+/// [`store_at`] stays on the destination's filesystem.
+fn temp_path(path: &Path, attempt: u32) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CREDENTIALS_FILE);
+    parent.join(format!(
+        ".{name}.tmp-{}-{}-{attempt}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+    ))
+}
+
+/// Write `contents` to a fresh owner-only temporary file beside `path` and
+/// return its path. `create_new` (`O_EXCL`) both requests the mode at
+/// creation and refuses to clobber an existing file, so a name collision is
+/// a detected retry rather than a silent truncation.
+fn write_temp_file(path: &Path, contents: &[u8]) -> Result<PathBuf, std::io::Error> {
+    for attempt in 0..TEMP_NAME_ATTEMPTS {
+        let tmp = temp_path(path, attempt);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(contents) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(tmp);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every temporary credential file name was taken",
+    ))
+}
+
+/// Rename the temporary file over `path`.
+fn replace_file(tmp: &Path, path: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
+        std::fs::rename(tmp, path)
     }
     #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    {
+        // Windows `rename` refuses to replace an existing destination.
+        match std::fs::rename(tmp, path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.exists() => {
+                std::fs::remove_file(path)?;
+                std::fs::rename(tmp, path)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Current epoch time in milliseconds (0 when the clock is behind the epoch,
@@ -120,24 +201,30 @@ impl Credentials {
 mod tests {
     use super::*;
 
-    fn temp_dir() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("clanky-anthropic-test-{}", std::process::id()));
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clanky-anthropic-test-{tag}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    #[test]
-    fn credentials_roundtrip_through_disk() {
-        let dir = temp_dir();
-        let path = dir.join("credentials.json");
-        let creds = Credentials {
+    fn sample_creds() -> Credentials {
+        Credentials {
             access_token: "sk-ant-oat01-x".into(),
             refresh_token: "sk-ant-ort01-y".into(),
             expires_at: 1_791_604_609_925,
             refresh_token_expires_at: None,
-        };
+        }
+    }
+
+    #[test]
+    fn credentials_roundtrip_through_disk() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("credentials.json");
+        let creds = sample_creds();
         store_at(&path, &creds).unwrap();
         #[cfg(unix)]
         {
@@ -146,6 +233,53 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "credential file is user-only");
         }
         assert_eq!(read_credentials(&path).unwrap(), creds);
+        // The temporary file was renamed into place, not left behind.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("credentials.json")]);
+    }
+
+    #[test]
+    fn store_at_replaces_an_existing_file_with_owner_only_mode() {
+        let dir = temp_dir("replace");
+        let path = dir.join("credentials.json");
+        std::fs::write(&path, "old credentials").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let creds = sample_creds();
+        store_at(&path, &creds).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "credential file is user-only");
+        }
+        assert_eq!(read_credentials(&path).unwrap(), creds);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("credentials.json")]);
+    }
+
+    #[test]
+    fn the_temporary_file_is_a_sibling_of_the_destination() {
+        // The rename into place is only atomic (and only possible) on one
+        // filesystem; keeping the temp file in the destination's own
+        // directory makes that true even when `~/.clanky` is a bind mount
+        // from the host into a container.
+        let dir = temp_dir("sibling");
+        let path = dir.join("credentials.json");
+        let tmp = temp_path(&path, 0);
+        assert_eq!(tmp.parent(), path.parent());
+        assert_eq!(tmp.parent(), Some(dir.as_path()));
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".credentials.json.tmp-"), "{name}");
     }
 
     #[test]
