@@ -647,6 +647,10 @@ pub fn fold_settings(data: &SessionData) -> SessionSettings {
 /// callers re-assemble it) from session records. Tool results are matched
 /// to their calls by order; calls without a result (interrupted turn)
 /// get a synthetic error result so the sequence stays backend-valid.
+/// The repair happens when the next `user` or `assistant` record is
+/// reached (and at EOF for a session that ends mid-turn): an unmatched
+/// call must not stay in the queue past the turn that issued it, or a
+/// later round's real result would be attached to the interrupted call.
 ///
 /// A round is recorded as a `thinking` record followed by its `assistant`
 /// record, so a `thinking` record's passback blocks (M23) are folded onto
@@ -668,6 +672,11 @@ pub fn history_from_records(records: &[Record]) -> Vec<ChatMessage> {
         match record {
             Record::User { text } => {
                 pending_blocks = None;
+                // A new user turn ends any previous turn: calls still
+                // waiting for a result were interrupted, so answer them
+                // before the new message instead of letting a later
+                // round's real result attach to them.
+                flush_awaiting(&mut messages, &mut awaiting);
                 messages.push(ChatMessage::user(text));
             }
             Record::Thinking { blocks, .. } => {
@@ -683,6 +692,9 @@ pub fn history_from_records(records: &[Record]) -> Vec<ChatMessage> {
             | Record::StopReason { .. }
             | Record::Settings { .. } => pending_blocks = None,
             Record::Assistant { text, calls } => {
+                // An assistant message cannot follow unanswered tool calls
+                // (same reason as for `user` above).
+                flush_awaiting(&mut messages, &mut awaiting);
                 for call in calls {
                     awaiting.push_back(call.id.clone());
                 }
@@ -712,10 +724,16 @@ pub fn history_from_records(records: &[Record]) -> Vec<ChatMessage> {
             }
         }
     }
+    flush_awaiting(&mut messages, &mut awaiting);
+    messages
+}
+
+/// Answer every tool call still waiting for a result with the synthetic
+/// interruption result, in call order.
+fn flush_awaiting(messages: &mut Vec<ChatMessage>, awaiting: &mut VecDeque<String>) {
     for id in awaiting.drain(..) {
         messages.push(ChatMessage::tool(id, "ERROR: turn was interrupted"));
     }
-    messages
 }
 
 /// Convenience: one chat round's usage as a record (clamps `None`s for
@@ -1482,6 +1500,107 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert!(
             matches!(&history[2], ChatMessage::Tool { content, .. } if content.contains("interrupted"))
+        );
+    }
+
+    /// A call left unanswered by an interrupted turn is repaired *before*
+    /// the next user turn, not at EOF: otherwise the next round's real
+    /// result would be attached to the interrupted call and the later
+    /// call would receive the synthetic interruption result.
+    #[test]
+    fn interrupted_calls_are_repaired_before_the_next_user_turn() {
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        };
+        let records = vec![
+            Record::User {
+                text: "first".into(),
+            },
+            Record::Assistant {
+                text: String::new(),
+                calls: vec![call("call_interrupted")],
+            },
+            // No result: the process died mid-flight, then the user
+            // resumed the session with another prompt.
+            Record::User {
+                text: "second".into(),
+            },
+            Record::Assistant {
+                text: String::new(),
+                calls: vec![call("call_later")],
+            },
+            Record::ToolResult {
+                name: "bash".into(),
+                output: "real result".into(),
+                images: None,
+            },
+            Record::Assistant {
+                text: "done".into(),
+                calls: vec![],
+            },
+        ];
+        let history = history_from_records(&records);
+        assert_eq!(
+            history.len(),
+            7,
+            "user, assistant, repair, user, assistant, tool, assistant"
+        );
+        assert_eq!(history[0].content(), "first");
+        assert!(
+            matches!(&history[2], ChatMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call_interrupted" && content.contains("interrupted")),
+            "the interrupted call gets the synthetic result: {:?}",
+            history[2]
+        );
+        assert_eq!(history[3].content(), "second");
+        assert!(
+            matches!(&history[5], ChatMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call_later" && content == "real result"),
+            "the later call gets its real result: {:?}",
+            history[5]
+        );
+    }
+
+    /// Same repair at an assistant boundary: an assistant message cannot
+    /// follow unanswered tool calls, so they are answered before it.
+    #[test]
+    fn interrupted_calls_are_repaired_before_the_next_assistant_message() {
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        };
+        let records = vec![
+            Record::User { text: "go".into() },
+            Record::Assistant {
+                text: String::new(),
+                calls: vec![call("call_abandoned")],
+            },
+            Record::Assistant {
+                text: String::new(),
+                calls: vec![call("call_next")],
+            },
+            Record::ToolResult {
+                name: "bash".into(),
+                output: "real result".into(),
+                images: None,
+            },
+        ];
+        let history = history_from_records(&records);
+        assert_eq!(history.len(), 5, "user, assistant, repair, assistant, tool");
+        assert!(
+            matches!(&history[2], ChatMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call_abandoned" && content.contains("interrupted")),
+            "the abandoned call is repaired before the next assistant: {:?}",
+            history[2]
+        );
+        assert!(
+            matches!(&history[4], ChatMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call_next" && content == "real result"),
+            "the next call keeps its real result: {:?}",
+            history[4]
         );
     }
 

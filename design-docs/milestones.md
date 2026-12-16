@@ -132,6 +132,16 @@ cheap rate is still being applied.
 - `/name`, `/resume` (picker), autosave
 - Done when: kill the TUI mid-session, resume, full context restored.
 
+  Later fix (code review): resuming an interrupted session could attach a
+  tool result to the wrong call. `history_from_records` kept unmatched calls
+  in one queue across turns and repaired them only at EOF, so a later
+  round's real result was matched to the interrupted call and the later
+  call got the synthetic `ERROR: turn was interrupted` result.
+  Unmatched calls are now repaired when the next `user` or `assistant`
+  record is reached (and at EOF only for a session that ends mid-turn).
+  Tests: `interrupted_calls_are_repaired_before_the_next_user_turn` and
+  `interrupted_calls_are_repaired_before_the_next_assistant_message`.
+
 ## ✔ M5 — Slash commands + pickers
 - `/model`, `/provider`, `/thinking`, `/sampling`, prompt templates `/\<name\>`
 - Unknown command → error, not sent to the model
