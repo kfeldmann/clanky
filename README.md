@@ -855,6 +855,12 @@ the request repeated, per Anthropic's continuation contract, until the
 turn really finishes — the same round cap that bounds tool-call loops
 bounds a runaway continuation.
 
+Mid-stream failures are errors, not silent truncations: Anthropic reports
+them as an `error` event after the HTTP 200 (an overload, for example), and
+a stream that ends without `message_stop` is treated as a cut-off answer.
+The provider's error message is surfaced, and whatever text already streamed
+is kept in the partial round.
+
 Notes:
 
 - The default model is `claude-haiku-4-5-20251001` (from the live catalog;

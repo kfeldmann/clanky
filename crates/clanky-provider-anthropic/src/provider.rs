@@ -516,6 +516,7 @@ impl<B: crate::backend::Backend> Handler for AnthropicProvider<B> {
                 .post_stream(&self.url("v1/messages"), auth, &body)
         })?;
         let mut state = adapter::StreamState::default();
+        let mut stopped = false;
         for payload in payloads {
             // Spec §7: stop promptly once the client cancels. The check runs
             // between SSE events; a cancel during a blocked read is handled
@@ -533,9 +534,31 @@ impl<B: crate::backend::Backend> Handler for AnthropicProvider<B> {
             }
             let event: adapter::StreamEvent = serde_json::from_str(trimmed)
                 .map_err(|e| Error::Protocol(format!("malformed stream event: {e}")))?;
-            if state.ingest(&event, sink) {
-                break; // message_stop
+            match state.ingest(&event, sink) {
+                adapter::StreamOutcome::Continue => {}
+                adapter::StreamOutcome::Stopped => {
+                    stopped = true;
+                    break;
+                }
+                adapter::StreamOutcome::Error(error) => {
+                    // A 200 is not a success: Anthropic reports mid-stream
+                    // failures (overloaded, etc.) as an `error` event. The
+                    // chunks already delivered stay in the client's partial
+                    // round; the turn fails with the provider's message.
+                    return Err(provider_error_from_body(&error));
+                }
             }
+        }
+        if !stopped {
+            // A stream that stops without `message_stop` was cut off
+            // mid-answer; reporting `stop` would turn a truncated response
+            // into a successful turn. What streamed before the cut stays.
+            return Err(Error::Provider {
+                code: ErrorCode::Backend,
+                message: "stream ended before message_stop (the answer was cut off)".into(),
+                retryable: true,
+                retry_after_ms: None,
+            });
         }
         let parts = state.finish();
         Ok(ChatDone {
@@ -575,16 +598,7 @@ impl<B: crate::backend::Backend> AnthropicProvider<B> {
         if let Some(err) = parsed.error.as_ref() {
             // The non-streaming error shape rides in the 200/body the
             // adapter parses (`{"type":"error","error":{...}}`).
-            let message = err
-                .message
-                .clone()
-                .unwrap_or_else(|| "unknown provider error".into());
-            return Err(Error::Provider {
-                code: ErrorCode::Backend,
-                message,
-                retryable: true,
-                retry_after_ms: None,
-            });
+            return Err(provider_error_from_body(err));
         }
         let parts = adapter::response_to_events(&parsed, sink);
         Ok(ChatDone {
@@ -631,6 +645,41 @@ fn parse_model_list(body: &str) -> Result<Vec<ModelInfo>, Error> {
             })
         })
         .collect())
+}
+
+/// Map an Anthropic error object (a stream `error` event or a 200 body's
+/// `error` field) to a request-scoped protocol error. The `type` picks the
+/// protocol code — `overloaded_error`/`api_error` are retryable backend
+/// failures, `rate_limit_error` a retryable rate limit, and the client-side
+/// error types are not retried. The provider's own `message` is surfaced
+/// verbatim (falling back to the error type only when it is absent).
+fn provider_error_from_body(err: &adapter::AnthropicErrorBody) -> Error {
+    let kind = err.r#type.as_deref().unwrap_or("");
+    let code = match kind {
+        "authentication_error" | "permission_error" => ErrorCode::Auth,
+        "rate_limit_error" => ErrorCode::RateLimit,
+        "invalid_request_error" | "not_found_error" | "request_too_large" => {
+            ErrorCode::InvalidRequest
+        }
+        _ => ErrorCode::Backend,
+    };
+    let message = err
+        .message
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| {
+            if kind.is_empty() {
+                "unknown provider error".into()
+            } else {
+                format!("provider error: {kind}")
+            }
+        });
+    Error::Provider {
+        code,
+        message,
+        retryable: matches!(code, ErrorCode::RateLimit | ErrorCode::Backend),
+        retry_after_ms: None,
+    }
 }
 
 /// Map a backend (HTTP-layer) failure to a request-scoped protocol error.
@@ -1008,6 +1057,150 @@ mod tests {
         // The partial round's usage is still reported (core decides what
         // to bill for an unfinished turn).
         assert_eq!(done.usage.as_ref().unwrap().completion_tokens, Some(13));
+    }
+
+    #[test]
+    fn a_stream_error_after_text_fails_the_turn_and_keeps_the_partial_text() {
+        // Anthropic reports mid-stream failures as an `error` event after
+        // the HTTP 200 and any text already streamed. That must surface as
+        // a provider error with the provider's own message — never as a
+        // successful `stop` — while the text that arrived before it stays.
+        let sse = vec![
+            json!({
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}
+            })
+            .to_string(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text"}
+            })
+            .to_string(),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "partial"}
+            })
+            .to_string(),
+            json!({
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "Overloaded"}
+            })
+            .to_string(),
+        ];
+        let mut provider = provider(sse);
+        let (chunks, done) = run_chat(
+            &mut provider,
+            &request("claude-haiku-4-5-20251001", vec![ChatMessage::user("hi")]),
+        );
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                ChunkPayload::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "partial", "the streamed text before the error stays");
+        match done {
+            Err(Error::Provider {
+                code,
+                message,
+                retryable,
+                ..
+            }) => {
+                assert_eq!(code, ErrorCode::Backend);
+                assert!(retryable, "overloaded is transient");
+                assert!(message.contains("Overloaded"), "{message}");
+            }
+            other => panic!("expected a provider error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_message_stop_is_a_cut_off_failure() {
+        // EOF before `message_stop` is a truncated answer: reporting `stop`
+        // would mark it successful. The partial text still streamed.
+        let sse = vec![
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text"}
+            })
+            .to_string(),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "cut off"}
+            })
+            .to_string(),
+        ];
+        let mut provider = provider(sse);
+        let (chunks, done) = run_chat(
+            &mut provider,
+            &request("claude-haiku-4-5-20251001", vec![ChatMessage::user("hi")]),
+        );
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                ChunkPayload::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "cut off");
+        match done {
+            Err(Error::Provider {
+                code,
+                message,
+                retryable,
+                ..
+            }) => {
+                assert_eq!(code, ErrorCode::Backend);
+                assert!(retryable);
+                assert!(message.contains("message_stop"), "{message}");
+            }
+            other => panic!("expected a provider error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_error_types_map_to_protocol_codes() {
+        // The provider's error type picks the protocol code: rate limits
+        // stay rate limits (and retryable), auth failures are not retried.
+        let cases = [
+            ("rate_limit_error", ErrorCode::RateLimit, true),
+            ("authentication_error", ErrorCode::Auth, false),
+            ("invalid_request_error", ErrorCode::InvalidRequest, false),
+        ];
+        for (kind, expected_code, expected_retryable) in cases {
+            let sse = vec![
+                json!({
+                    "type": "error",
+                    "error": {"type": kind, "message": "provider says no"}
+                })
+                .to_string(),
+            ];
+            let mut provider = provider(sse);
+            let err = run_chat(
+                &mut provider,
+                &request("claude-haiku-4-5-20251001", vec![ChatMessage::user("hi")]),
+            )
+            .1
+            .unwrap_err();
+            match err {
+                Error::Provider {
+                    code,
+                    message,
+                    retryable,
+                    ..
+                } => {
+                    assert_eq!(code, expected_code, "type {kind}");
+                    assert_eq!(retryable, expected_retryable, "type {kind}");
+                    assert!(message.contains("provider says no"), "{message}");
+                }
+                other => panic!("expected a provider error, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1871,7 +2064,10 @@ mod tests {
         let mut terminal = false;
         for payload in payloads(STREAM_BASIC) {
             let event: StreamEvent = serde_json::from_str(payload.trim()).unwrap();
-            if state.ingest(&event, &mut |_| {}) {
+            if matches!(
+                state.ingest(&event, &mut |_| {}),
+                adapter::StreamOutcome::Stopped
+            ) {
                 terminal = true;
                 break;
             }

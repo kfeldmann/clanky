@@ -198,8 +198,8 @@ M10 pattern but with Anthropic-native events instead of OpenAI deltas:
   other plugins; Anthropic interleaves `event:` lines with `data:` lines,
   which the framer ignores). The non-streaming `post_message` stays (a
   user-set `stream = false` in `[sampling]` buys the one-shot shape).
-- `adapter.rs` grew `StreamEvent` (lenient parse of all five event types)
-  and `StreamState`, which maps: `content_block_delta`
+- `adapter.rs` grew `StreamEvent` (lenient parse of all six event types,
+  `error` included) and `StreamState`, which maps: `content_block_delta`
   `text_delta`/`thinking_delta` → `text`/`thinking` chunks;
   `input_json_delta.partial_json` → `toolCallArgs` fragments verbatim
   (Anthropic guarantees per-block fragments concatenate to one valid JSON
@@ -207,7 +207,11 @@ M10 pattern but with Anthropic-native events instead of OpenAI deltas:
   `content_block_start` of `tool_use` → `toolCallStart`;
   `message_delta` → finish reason (`stop_reason` rides the same `delta`
   field a content_block_delta uses) and the cumulative usage (which wins
-  over `message_start`'s snapshot); `message_stop` is terminal.
+  over `message_start`'s snapshot); `message_stop` is terminal. An
+  `error` event is terminal too and surfaces the provider's error body as
+  a provider error (a 200 is not a success); EOF without `message_stop`
+  is a cut-off failure, never a successful stop. Chunks streamed before
+  either failure stay in the partial round.
 - Wire vs protocol indices: Anthropic numbers *all* content blocks
   (text/thinking/tool_use interleave); the protocol numbers *tool calls*.
   `StreamState` keys blocks by wire `index` and assigns tool-call indices

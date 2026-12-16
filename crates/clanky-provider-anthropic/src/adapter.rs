@@ -437,6 +437,9 @@ fn map_stop_reason(reason: Option<&str>) -> FinishReason {
 ///   "usage":{...}}` (the usage here is cumulative output_tokens) — note the
 ///   stop reason rides in the same `delta` field a content_block_delta uses
 /// - `message_stop`: `{"type":"message_stop"}` (terminal)
+/// - `error`: `{"type":"error","error":{"type":"overloaded_error",
+///   "message":...}}` (terminal — Anthropic reports a mid-stream failure
+///   after the HTTP 200; there is no `message_stop` after it)
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StreamEvent {
     #[serde(default)]
@@ -456,6 +459,9 @@ pub struct StreamEvent {
     /// `message` of a `message_start` (usage only).
     #[serde(default)]
     pub message: Option<AnthropicResponse>,
+    /// `error` of an `error` event.
+    #[serde(default)]
+    pub error: Option<AnthropicErrorBody>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
@@ -500,6 +506,17 @@ fn is_reasoning_block(kind: &str) -> bool {
     matches!(kind, "thinking" | "redacted_thinking")
 }
 
+/// What one ingested stream event means for the provider's read loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamOutcome {
+    /// Not terminal: keep reading events.
+    Continue,
+    /// `message_stop`: the stream ended normally.
+    Stopped,
+    /// An `error` event: the turn failed with the provider's error body.
+    Error(AnthropicErrorBody),
+}
+
 /// Stream state, mirroring the wire exactly: one block per `index`, tool
 /// calls numbered by announcement order so the client's assembler (which
 /// keys on a 0..n `toolCall` index) keeps them apart.
@@ -516,19 +533,18 @@ pub struct StreamState {
 
 impl StreamState {
     /// Ingest one stream event, translating it into protocol chunks.
-    /// Returns `true` for the terminal `message_stop` event.
     pub fn ingest(
         &mut self,
         event: &StreamEvent,
         sink: &mut dyn FnMut(clanky_protocol::ChunkPayload),
-    ) -> bool {
+    ) -> StreamOutcome {
         use clanky_protocol::ChunkPayload;
         match event.r#type.as_str() {
             "message_start" => {
                 if let Some(usage) = event.message.as_ref().and_then(|m| m.usage.as_ref()) {
                     self.usage = Some(usage_from_anthropic(usage));
                 }
-                false
+                StreamOutcome::Continue
             }
             "content_block_start" => {
                 let started = event.content_block.clone().unwrap_or_default();
@@ -552,17 +568,17 @@ impl StreamState {
                     });
                     self.tool_index += 1;
                 }
-                false
+                StreamOutcome::Continue
             }
             "content_block_delta" => {
                 let Some(delta) = event.delta.as_ref() else {
-                    return false;
+                    return StreamOutcome::Continue;
                 };
                 // Deltas for an unannounced block are dropped: the wire
                 // guarantees a `content_block_start` first, and without it
                 // there is no type to map the delta onto.
                 let Some(block) = self.blocks.get_mut(&event.index) else {
-                    return false;
+                    return StreamOutcome::Continue;
                 };
                 match delta.r#type.as_str() {
                     "text_delta" => {
@@ -602,7 +618,7 @@ impl StreamState {
                     }
                     _ => {}
                 }
-                false
+                StreamOutcome::Continue
             }
             "message_delta" => {
                 if let Some(stop) = event.delta.as_ref().and_then(|d| d.stop_reason.as_deref()) {
@@ -614,13 +630,13 @@ impl StreamState {
                 if let Some(usage) = event.usage.as_ref() {
                     self.usage = Some(usage_from_anthropic(usage));
                 }
-                false
+                StreamOutcome::Continue
             }
             // A block is complete: hand back its passback payload as one
             // terminal chunk (M23).
             "content_block_stop" => {
                 self.close_block(event.index, sink);
-                false
+                StreamOutcome::Continue
             }
             "message_stop" => {
                 // A stream that ended without a `content_block_stop` for a
@@ -636,10 +652,14 @@ impl StreamState {
                 for index in open {
                     self.close_block(index, sink);
                 }
-                true
+                StreamOutcome::Stopped
             }
+            // Anthropic reports a mid-stream failure (overloaded, etc.) as
+            // an `error` event after the 200; it is terminal and must
+            // surface as a provider error, never as a successful stop.
+            "error" => StreamOutcome::Error(event.error.clone().unwrap_or_default()),
             // `ping` and anything else carry no protocol content.
-            _ => false,
+            _ => StreamOutcome::Continue,
         }
     }
 
@@ -713,7 +733,8 @@ impl StreamState {
         self.usage
     }
 
-    /// Terminal status when the stream ran to its `message_stop`.
+    /// Terminal status when the stream ran to its `message_stop` (only
+    /// valid after a [`StreamOutcome::Stopped`] outcome).
     pub fn finish(self) -> ChatDoneParts {
         ChatDoneParts {
             finish_reason: self.finish_reason.unwrap_or(FinishReason::Stop),
@@ -1272,8 +1293,10 @@ mod tests {
         let mut chunks = Vec::new();
         let mut state = StreamState::default();
         for event in stream_events(text) {
-            if state.ingest(&event, &mut |c| chunks.push(c)) {
-                break;
+            match state.ingest(&event, &mut |c| chunks.push(c)) {
+                StreamOutcome::Continue => {}
+                StreamOutcome::Stopped => break,
+                StreamOutcome::Error(err) => panic!("unexpected stream error: {err:?}"),
             }
         }
         (chunks, state.finish())
@@ -1368,7 +1391,10 @@ mod tests {
         let mut state = StreamState::default();
         for raw in events {
             let event: StreamEvent = serde_json::from_str(raw).expect("valid event");
-            if state.ingest(&event, &mut |c| chunks.push(c)) {
+            if matches!(
+                state.ingest(&event, &mut |c| chunks.push(c)),
+                StreamOutcome::Stopped
+            ) {
                 break;
             }
         }
@@ -1581,16 +1607,52 @@ mod tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}"#,
         ] {
             let event: StreamEvent = serde_json::from_str(raw).unwrap();
-            if state.ingest(&event, &mut |c| chunks.push(c)) {
+            if matches!(
+                state.ingest(&event, &mut |c| chunks.push(c)),
+                StreamOutcome::Stopped
+            ) {
                 break;
             }
         }
         assert!(chunks.is_empty());
-        // A turn cut short before message_stop still reports a stop
-        // (usage absent — nothing was reported).
+        // A stream with no message_delta still reports a stop (usage
+        // absent — nothing was reported).
         let parts = state.finish();
         assert_eq!(parts.finish_reason, FinishReason::Stop);
         assert_eq!(parts.usage, None);
+    }
+
+    #[test]
+    fn an_error_event_is_terminal_and_carries_the_provider_error() {
+        let mut state = StreamState::default();
+        let mut chunks = Vec::new();
+        let mut outcomes = Vec::new();
+        for raw in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            let event: StreamEvent = serde_json::from_str(raw).unwrap();
+            let outcome = state.ingest(&event, &mut |c| chunks.push(c));
+            let terminal = !matches!(outcome, StreamOutcome::Continue);
+            outcomes.push(outcome);
+            if terminal {
+                break;
+            }
+        }
+        assert_eq!(
+            outcomes.last(),
+            Some(&StreamOutcome::Error(AnthropicErrorBody {
+                r#type: Some("overloaded_error".into()),
+                message: Some("Overloaded".into()),
+            })),
+            "the error event is terminal and parsed"
+        );
+        assert!(matches!(
+            chunks.as_slice(),
+            [ChunkPayload::Text { text }] if text == "partial"
+        ));
     }
 
     #[test]

@@ -359,6 +359,23 @@ real tenant.
   the same round cap that bounds tool-call loops bounds a runaway
   continuation. DeepInfra/LiteLLM have no such concept and never emit it.
 
+  Later fix (code review): Anthropic streaming errors were reported as
+  successful turns. The adapter ignored `type: "error"` events and the
+  provider treated EOF without `message_stop` as completion, so a mocked
+  overload after a text delta produced `done / stop` and discarded the
+  error message. `StreamState::ingest` now returns a `StreamOutcome`
+  (`Continue` / `Stopped` / `Error`), parsing the terminal `error` event's
+  provider body; the provider maps its type to a protocol code
+  (`overloaded_error`/`api_error` → retryable `backend`,
+  `rate_limit_error` → `rateLimit`, client error types → `auth`/
+  `invalidRequest`) and surfaces the provider's message. A stream that
+  ends without `message_stop` fails as a cut-off answer instead of
+  reporting `stop`; chunks already streamed stay in the partial round on
+  both paths. Tests: `an_error_event_is_terminal_and_carries_the_provider_error`
+  (adapter); `a_stream_error_after_text_fails_the_turn_and_keeps_the_partial_text`,
+  `a_stream_that_ends_without_message_stop_is_a_cut_off_failure`,
+  `stream_error_types_map_to_protocol_codes` (provider).
+
 ### ✔ M11c — API-key fallback + polish
 - `x-api-key` request mode beside bearer (the two auth modes differ only in
   headers) — covers any tenant/user that *does* have a key
