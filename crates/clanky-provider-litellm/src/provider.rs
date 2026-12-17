@@ -899,7 +899,8 @@ mod tests {
     fn args_before_id_are_buffered_not_dropped() {
         // Regression: a delta carrying args but not yet id/name used to hit
         // the early `return` and lose the fragment, truncating the assembled
-        // arguments. The fragment must be buffered until the call starts.
+        // arguments. The buffered prefix must be emitted once when the call
+        // starts, before the announcing delta's own fragment is forwarded.
         let sse = vec![
             json!({"choices": [{"delta": {"tool_calls": [{
                 "index": 0, "function": {"arguments": "{\"command\": "}
@@ -921,6 +922,10 @@ mod tests {
                     index: 0,
                     id: "call_1".into(),
                     name: "bash".into(),
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "{\"command\": ".into(),
                 },
                 ChunkPayload::ToolCallArgs {
                     index: 0,

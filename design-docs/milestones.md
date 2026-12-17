@@ -2945,6 +2945,20 @@ the OpenAPI spec (`openapi.yaml`), and a live `GET /api/v1/models` dump
   glue over it; the protocol crate gained three tests for it (handshake
   identity, per-request error, non-provider error → `internal`).
 
+  Later fix (code review): OpenAI-compatible tool calls lost early argument
+  fragments. `StreamState::ingest_tool_call` buffered fragments that arrived
+  before the call's id/name in `CallAccumulator.args`, but never emitted
+  that buffer, so an OpenRouter stream whose first delta carried
+  `{"command":` and whose announcing delta carried `"ls"}` forwarded only
+  the suffix. Announcing the call now emits the buffered prefix once as a
+  `toolCallArgs` chunk, then the announcing delta's own fragment and later
+  fragments are forwarded normally. Tests:
+  `args_buffered_before_the_call_is_announced_are_emitted_once`,
+  `fragments_after_announcement_are_forwarded_after_the_buffered_prefix`
+  (shared crate); the OpenRouter `early_tool_call_arguments_are_not_lost`
+  and DeepInfra/LiteLLM `args_before_id_are_buffered_not_dropped`
+  expectations now cover the full arguments.
+
 #### ✔ M24b — Capture, then the adapter
 - Capture first (the LiteLLM M10 pattern), into
   `crates/clanky-provider-openrouter/tests/fixtures/`: `models_user.json`

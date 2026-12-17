@@ -1329,6 +1329,46 @@ mod tests {
         assert_eq!(blocks_of(&chunks).len(), 1);
     }
 
+    #[test]
+    fn early_tool_call_arguments_are_not_lost() {
+        // Regression: an OpenRouter stream whose first delta carries an
+        // argument fragment without id/name lost that prefix — only the
+        // announcing delta's suffix was forwarded.
+        let sse = vec![
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "{\"command\":"}
+            }]}}]})
+            .to_string(),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_fixture",
+                "function": {"name": "bash", "arguments": "\"echo test\"}"}
+            }]}, "finish_reason": "tool_calls"}]})
+            .to_string(),
+            "[DONE]".to_string(),
+        ];
+        let mut provider = provider(sse);
+        let (chunks, done) = run_chat(&mut provider, &request("vendor/model"));
+        assert_eq!(
+            chunks,
+            vec![
+                ChunkPayload::ToolCallStart {
+                    index: 0,
+                    id: "call_fixture".into(),
+                    name: "bash".into(),
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "{\"command\":".into(),
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "\"echo test\"}".into(),
+                },
+            ]
+        );
+        assert_eq!(done.unwrap().finish_reason, FinishReason::ToolCalls);
+    }
+
     // --- mid-stream errors (a 200 is not a success) ----------------------
 
     #[test]

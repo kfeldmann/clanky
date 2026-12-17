@@ -94,6 +94,8 @@ pub struct StreamState {
 struct CallAccumulator {
     id: String,
     name: String,
+    /// Arguments buffered until the call is announced; flushed once as the
+    /// first `toolCallArgs` chunk.
     args: String,
     started: bool,
 }
@@ -136,18 +138,11 @@ impl StreamState {
             self.calls.push(CallAccumulator::default());
         }
         let acc = &mut self.calls[call.index as usize];
-        // Args may arrive before the id/name: some backends lead with an
-        // index-only placeholder and put the first args fragment on the
-        // same delta as (or even before) the id. Buffer the fragment into
-        // the accumulator regardless of `started` so it is never lost.
         let args_fragment = call
             .function
             .arguments
             .and_then(args_string)
             .filter(|s| !s.is_empty());
-        if let Some(fragment) = &args_fragment {
-            acc.args.push_str(fragment);
-        }
         if !acc.started {
             // The id/name may still be on later deltas (some backends lead
             // with an index-only placeholder); wait until we have something
@@ -159,8 +154,12 @@ impl StreamState {
                 acc.name = name;
             }
             if acc.id.is_empty() && acc.name.is_empty() {
-                // Nothing to announce yet; buffered args stay in `acc.args`
-                // and are emitted once the call starts.
+                // Nothing to announce yet; buffer this fragment (args may
+                // arrive before the id/name, even on an index-only
+                // placeholder) so it is emitted once the call starts.
+                if let Some(fragment) = &args_fragment {
+                    acc.args.push_str(fragment);
+                }
                 return;
             }
             if acc.id.is_empty() {
@@ -172,6 +171,16 @@ impl StreamState {
                 id: acc.id.clone(),
                 name: acc.name.clone(),
             });
+            // Announcement flushes the arguments buffered before the call
+            // metadata exactly once; this delta's own fragment is forwarded
+            // below like any other.
+            if !acc.args.is_empty() {
+                let args_chunk = std::mem::take(&mut acc.args);
+                sink(ChunkPayload::ToolCallArgs {
+                    index: call.index,
+                    args_chunk,
+                });
+            }
         } else if call
             .id
             .as_deref()
@@ -279,9 +288,7 @@ mod tests {
         // Some OpenAI-compatible backends emit a bare index placeholder
         // before the first real delta for that index. It announces nothing;
         // the real id/name then announce the call, and its own args are
-        // emitted as usual. (This pins the pre-refactor behavior exactly,
-        // including the fact that a fragment buffered on the placeholder
-        // delta is not replayed — M24a is a pure move, not a fix.)
+        // emitted as usual.
         let (chunks, done) = chunks(&[
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}),
             json!({"choices": [{"delta": {"tool_calls": [
@@ -304,6 +311,91 @@ mod tests {
             ]
         );
         assert_eq!(done.finish_reason, FinishReason::ToolCalls);
+    }
+
+    #[test]
+    fn args_buffered_before_the_call_is_announced_are_emitted_once() {
+        // Regression: fragments that arrive before the id/name were buffered
+        // in `acc.args` and then dropped when the call was announced, so the
+        // stream forwarded only the suffix. The buffered prefix must be
+        // emitted once with the announcement, then the announcing delta's
+        // own fragment and later ones forwarded normally without replaying
+        // the buffer.
+        let (chunks, done) = chunks(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "{\"command\":"}}
+            ]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "function": {"name": "bash", "arguments": "\"ls\"}"}}
+            ]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": ""}}
+            ]}, "finish_reason": "tool_calls"}]}),
+        ]);
+        assert_eq!(
+            chunks,
+            vec![
+                ChunkPayload::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into()
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "{\"command\":".into()
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "\"ls\"}".into()
+                },
+            ]
+        );
+        assert_eq!(done.finish_reason, FinishReason::ToolCalls);
+    }
+
+    #[test]
+    fn fragments_after_announcement_are_forwarded_after_the_buffered_prefix() {
+        let (chunks, _) = chunks(&[
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "{\"a\":"}}
+            ]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "function": {"name": "bash", "arguments": "1"}}
+            ]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": ",\"b\":2}"}}
+            ]}}]}),
+        ]);
+        let args: String = chunks
+            .iter()
+            .filter_map(|c| match c {
+                ChunkPayload::ToolCallArgs { args_chunk, .. } => Some(args_chunk.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, "{\"a\":1,\"b\":2}");
+        assert_eq!(
+            chunks,
+            vec![
+                ChunkPayload::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "bash".into()
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "{\"a\":".into()
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: "1".into()
+                },
+                ChunkPayload::ToolCallArgs {
+                    index: 0,
+                    args_chunk: ",\"b\":2}".into()
+                },
+            ]
+        );
     }
 
     #[test]
