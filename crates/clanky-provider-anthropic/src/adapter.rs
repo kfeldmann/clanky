@@ -311,6 +311,24 @@ pub struct AnthropicUsage {
     pub cache_creation_input_tokens: Option<u64>,
 }
 
+impl AnthropicUsage {
+    /// Merge a later usage report into this one. The stream reports usage
+    /// across events (`message_start` carries the prompt counts, a
+    /// `message_delta` often carries only the cumulative `output_tokens`),
+    /// so a field present in the later report wins and an absent field
+    /// keeps the value already seen.
+    fn merge(&mut self, later: &AnthropicUsage) {
+        self.input_tokens = later.input_tokens.or(self.input_tokens);
+        self.output_tokens = later.output_tokens.or(self.output_tokens);
+        self.cache_read_input_tokens = later
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens = later
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct AnthropicErrorBody {
     #[serde(default)]
@@ -526,7 +544,10 @@ pub struct StreamState {
     /// the wire type plus the passback payload (M23).
     blocks: std::collections::HashMap<u32, StreamBlock>,
     finish_reason: Option<FinishReason>,
-    usage: Option<Usage>,
+    /// Usage accumulated across the stream's events (merged field-by-field:
+    /// `message_start` supplies the prompt counts, `message_delta` the
+    /// cumulative output).
+    usage: Option<AnthropicUsage>,
     /// Protocol tool-call index of the next tool_use block.
     tool_index: u32,
 }
@@ -542,7 +563,7 @@ impl StreamState {
         match event.r#type.as_str() {
             "message_start" => {
                 if let Some(usage) = event.message.as_ref().and_then(|m| m.usage.as_ref()) {
-                    self.usage = Some(usage_from_anthropic(usage));
+                    self.merge_usage(usage);
                 }
                 StreamOutcome::Continue
             }
@@ -625,10 +646,11 @@ impl StreamState {
                     self.finish_reason = Some(map_stop_reason(Some(stop)));
                 }
                 // The final usage is cumulative; message_start's is a
-                // first-draft snapshot. Either may be absent — keep
-                // whichever is more recent.
+                // first-draft snapshot. Merge field-by-field so an
+                // output-only delta keeps the prompt counts from
+                // message_start.
                 if let Some(usage) = event.usage.as_ref() {
-                    self.usage = Some(usage_from_anthropic(usage));
+                    self.merge_usage(usage);
                 }
                 StreamOutcome::Continue
             }
@@ -728,9 +750,16 @@ impl StreamState {
             .count() as u32
     }
 
+    /// Merge one event's usage report into the accumulated usage.
+    fn merge_usage(&mut self, incoming: &AnthropicUsage) {
+        self.usage
+            .get_or_insert_with(AnthropicUsage::default)
+            .merge(incoming);
+    }
+
     /// The usage reported so far (for a cancelled turn's terminal status).
     pub fn clone_usage(&self) -> Option<Usage> {
-        self.usage
+        self.usage.as_ref().map(usage_from_anthropic)
     }
 
     /// Terminal status when the stream ran to its `message_stop` (only
@@ -738,20 +767,34 @@ impl StreamState {
     pub fn finish(self) -> ChatDoneParts {
         ChatDoneParts {
             finish_reason: self.finish_reason.unwrap_or(FinishReason::Stop),
-            usage: self.usage,
+            usage: self.usage.as_ref().map(usage_from_anthropic),
         }
     }
 }
 
 /// Anthropic usage → protocol usage (shared by the streaming and
 /// non-streaming paths).
+///
+/// Anthropic's `input_tokens` excludes cache reads and writes: the prompt is
+/// `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`,
+/// and the protocol's `prompt_tokens` is that full prompt total. The
+/// protocol's `cached_tokens` is the subset of `prompt_tokens` served from
+/// the cache, i.e. the read count only (cache writes are prompt tokens but
+/// are billed at the cache-write rate, not the cache-read rate).
 fn usage_from_anthropic(u: &AnthropicUsage) -> Usage {
+    let prompt_tokens = match (
+        u.input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+    ) {
+        (None, None, None) => None,
+        (input, read, creation) => {
+            Some(input.unwrap_or(0) + read.unwrap_or(0) + creation.unwrap_or(0))
+        }
+    };
     Usage {
-        prompt_tokens: u.input_tokens,
+        prompt_tokens,
         completion_tokens: u.output_tokens,
-        // Anthropic's cache fields do not map onto the protocol's OpenAI-style
-        // `cached_tokens` (that is a *read* count); carry the read count so
-        // the cost display can use it.
         cached_tokens: u.cache_read_input_tokens,
     }
 }
@@ -1330,6 +1373,70 @@ mod tests {
                 cached_tokens: Some(0),
             })
         );
+    }
+
+    #[test]
+    fn output_only_delta_keeps_input_and_cache_counts() {
+        // A `message_delta` often carries only the cumulative output_tokens;
+        // merging field-by-field must keep message_start's prompt counts
+        // rather than erasing them.
+        let (_, parts) = run_stream(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":975,\"cache_creation_input_tokens\":100,\"output_tokens\":1}}}\n\
+             data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\
+             data: {\"type\":\"message_stop\"}\n",
+        );
+        assert_eq!(
+            parts.usage,
+            Some(Usage {
+                // 25 uncached + 975 cache-read + 100 cache-write.
+                prompt_tokens: Some(1100),
+                completion_tokens: Some(42),
+                cached_tokens: Some(975),
+            })
+        );
+    }
+
+    #[test]
+    fn later_usage_fields_override_earlier_ones_per_field() {
+        let (_, parts) = run_stream(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":3,\"output_tokens\":1}}}\n\
+             data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":20,\"output_tokens\":9}}\n\
+             data: {\"type\":\"message_stop\"}\n",
+        );
+        assert_eq!(
+            parts.usage,
+            Some(Usage {
+                prompt_tokens: Some(28),
+                completion_tokens: Some(9),
+                cached_tokens: Some(5),
+            })
+        );
+    }
+
+    #[test]
+    fn usage_mapping_includes_cache_reads_and_writes_in_prompt_total() {
+        let response: AnthropicResponse = serde_json::from_str(
+            r#"{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":25,"cache_read_input_tokens":975,"cache_creation_input_tokens":100,"output_tokens":12}}"#,
+        )
+        .unwrap();
+        let parts = response_to_events(&response, &mut |_| {});
+        let usage = parts.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(1100));
+        assert_eq!(usage.cached_tokens, Some(975));
+        assert_eq!(usage.completion_tokens, Some(12));
+        assert!(
+            usage.cached_tokens.unwrap() <= usage.prompt_tokens.unwrap(),
+            "cached tokens are a subset of prompt tokens"
+        );
+
+        // Cache writes join the prompt total but are not cache-served reads.
+        let write_only: AnthropicResponse = serde_json::from_str(
+            r#"{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":100,"cache_creation_input_tokens":500,"output_tokens":1}}"#,
+        )
+        .unwrap();
+        let usage = response_to_events(&write_only, &mut |_| {}).usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(600));
+        assert_eq!(usage.cached_tokens, None);
     }
 
     #[test]

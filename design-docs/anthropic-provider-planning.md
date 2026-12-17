@@ -221,7 +221,13 @@ M10 pattern but with Anthropic-native events instead of OpenAI deltas:
 - Cancel (spec §7) is checked between SSE events, like LiteLLM; a cancel
   mid-turn ends with `cancelled` plus whatever usage was already reported.
 - Usage precedence note: `message_delta.usage` is cumulative and
-  authoritative; `message_start`'s is a first-draft snapshot.
+  authoritative; `message_start`'s is a first-draft snapshot. The two are
+  merged field-by-field (a later present field wins, an absent field keeps
+  the earlier value), so an output-only `message_delta` does not erase the
+  prompt counts from `message_start`. The protocol mapping reports
+  `prompt_tokens` as Anthropic's `input_tokens` plus cache reads and cache
+  writes (Anthropic's `input_tokens` excludes both), with `cached_tokens`
+  the cache-read subset only.
 - `build_request_body` gained a `stream` parameter (default true on the
   chat path), filled only as a gap — a user `stream = false` in
   `[sampling]` wins, per the invariants.

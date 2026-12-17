@@ -866,6 +866,12 @@ Notes:
 - The default model is `claude-haiku-4-5-20251001` (from the live catalog;
   overridable with `model` in settings or `--model`).
 - The model list comes from `GET /v1/models` on the authenticated account.
+- Token usage counts the whole prompt: `promptTokens` is Anthropic's
+  `input_tokens` plus cache reads (`cache_read_input_tokens`) and cache
+  writes (`cache_creation_input_tokens`), and `cachedTokens` is the
+  cache-read portion of it. Usage fields are merged across stream events,
+  so an output-only `message_delta` keeps the prompt counts reported by
+  `message_start`.
 - `ANTHROPIC_BASE_URL` overrides `https://api.anthropic.com`.
 - Thinking blocks are captured whole, signature included, and passed back
   verbatim on the next request: the round's blocks ride its assistant

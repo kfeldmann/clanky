@@ -311,7 +311,11 @@ Rules:
   `cachedTokens` field (a subset of `promptTokens`) says how much of the
   prompt the backend served from its prompt cache — OpenAI-compatible
   backends report it as `prompt_tokens_details.cached_tokens`, Anthropic
-  as `cache_read_input_tokens`. It is optional: absent means unknown, and
+  as `cache_read_input_tokens`. Anthropic's `input_tokens` excludes cache
+  reads and writes, so its plugin reports `promptTokens` as the full
+  prompt — `input_tokens + cache_read_input_tokens +
+  cache_creation_input_tokens` — while `cachedTokens` is only the
+  cache-read subset. It is optional: absent means unknown, and
   the client then prices the whole prompt at the full input rate. Reporting
   it lets the client's cost estimate use the provider's cheaper cache-read
   rate, and the client persists it in the session file so a resumed

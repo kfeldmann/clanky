@@ -386,6 +386,19 @@ real tenant.
   `a_stream_that_ends_without_message_stop_is_a_cut_off_failure`,
   `stream_error_types_map_to_protocol_codes` (provider).
 
+  Later fix (code review): Anthropic undercounted prompt and cache usage.
+  `StreamState` replaced the whole usage with each later event, so a
+  `message_delta` carrying only `output_tokens` erased the input and cache
+  counts from `message_start`. Usage is now accumulated field-by-field
+  across events (present fields win, absent fields keep their earlier
+  value), and `usage_from_anthropic` reports `prompt_tokens` as
+  `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+  (Anthropic's `input_tokens` excludes both cache fields), with
+  `cached_tokens` the cache-read subset. Tests:
+  `output_only_delta_keeps_input_and_cache_counts`,
+  `later_usage_fields_override_earlier_ones_per_field`,
+  `usage_mapping_includes_cache_reads_and_writes_in_prompt_total`.
+
 ### ✔ M11c — API-key fallback + polish
 - `x-api-key` request mode beside bearer (the two auth modes differ only in
   headers) — covers any tenant/user that *does* have a key
