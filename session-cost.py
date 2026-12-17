@@ -19,8 +19,10 @@ does), and an optional "/ 1M" suffix is ignored.
 
 `--thinking-passback POLICY` re-attributes the prompt as if clanky had run
 with a different reasoning-passback window (`off`, `previous-turn` or
-`all`); by default the policy recorded in the session's own settings is
-used. `--selftest` checks the attribution math on built-in sessions.
+`all`) for the whole session; by default each turn uses the policy that
+was in effect when that turn started, read from the session's own
+`settings` records. `--selftest` checks the attribution math on built-in
+sessions.
 
 How tokens are attributed
 -------------------------
@@ -64,8 +66,12 @@ one.
 
 How much of that reaches a prompt follows clanky's `thinking_passback`
 window, read from the session's `settings` records (`off`,
-`previous-turn` or `all`; `--thinking-passback` overrides it for a "what
-if"). The default, `previous-turn`, keeps the current turn's rounds and
+`previous-turn` or `all`). Each turn uses the policy that was in effect
+when that turn started: a settings record changes the window only for
+turns that start after it, so appending one without running another
+prompt does not rewrite earlier turns' attribution. `--thinking-passback`
+overrides the policy for every turn, for a whole-session "what if". The
+default, `previous-turn`, keeps the current turn's rounds and
 drops earlier turns': the tool loop's intra-turn passback is mandatory on
 Anthropic and DeepSeek, and only a prefix of whole turns may be dropped,
 so "current turn only" is the cheapest legal window. Measured on clanky's
@@ -240,16 +246,20 @@ class Session:
 
     The whole file is read before anything is folded, because the prompt
     side needs to know which round each record belongs to *and* which turn:
-    the passback window is a per-turn decision (see `_passback_context`).
+    the passback window is a per-turn decision (see `_passback_weight`).
     """
 
     def __init__(self, pricing=None, passback=None):
         self.price = pricing
-        # The policy in effect. `None` means "read it from the session's
-        # settings records" (the default: report what the session actually
-        # sent); an explicit value is a "what if".
+        # `None` means "use the policy in effect when each turn started",
+        # read from the session's `settings` records (the default: report
+        # what the session actually sent); an explicit value is a
+        # whole-session "what if".
         self.passback_override = passback
-        self.passback = DEFAULT_PASSBACK
+        # The policy active at each turn's start, indexed like `turn_of` in
+        # `fold_records` (turn 0 is before the first `user` record). Filled
+        # by `prepare`.
+        self.passback_by_turn = [DEFAULT_PASSBACK]
         # Character counts of the content each category contributed.
         # `context` is what the next request will re-send (user prompts,
         # earlier rounds, tool results); `pending` is the round in flight
@@ -270,39 +280,54 @@ class Session:
         self._blocks = []
 
     def prepare(self, records):
-        """Index the records' passback payloads and resolve the policy."""
+        """Index passback payloads and snapshot each turn's policy."""
         self._blocks = []
-        configured = None
+        self.passback_by_turn = [DEFAULT_PASSBACK]
+        configured = DEFAULT_PASSBACK
         for record in records:
             blocks = None
-            if isinstance(record, dict) and record.get("type") == "thinking":
-                blocks = record.get("blocks") or ()
+            if isinstance(record, dict):
+                kind = record.get("type")
+                if kind == "thinking":
+                    blocks = record.get("blocks") or ()
+                elif kind == "settings":
+                    value = (record.get("settings") or {}).get(
+                        "thinkingPassback")
+                    if value in PASSBACK_POLICIES:
+                        configured = value
+                elif kind == "user":
+                    # A turn starts here: the settings records before it
+                    # decide the policy its rounds use. A settings record
+                    # after the last turn's `user` record starts no turn,
+                    # so a trailing change does not rewrite history.
+                    self.passback_by_turn.append(configured)
             self._blocks.append(blocks)
-            if isinstance(record, dict) and record.get("type") == "settings":
-                value = (record.get("settings") or {}).get("thinkingPassback")
-                if value in PASSBACK_POLICIES:
-                    configured = value
+
+    def passback_for(self, turn):
+        """The passback policy in effect for a round in `turn`."""
         if self.passback_override is not None:
-            self.passback = self.passback_override
-        elif configured is not None:
-            self.passback = configured
+            return self.passback_override
+        if turn < len(self.passback_by_turn):
+            return self.passback_by_turn[turn]
+        return DEFAULT_PASSBACK
 
     def _passback_weight(self, billed, turn):
         """The passed-back thinking a round in `turn` carries.
 
         `billed` is the payload of the rounds that already finished, as
         `(turn, weight)` pairs: a round's prompt carries the payload of
-        every *earlier* round the window keeps — all of them with `all`,
-        only the same turn's with `previous-turn` (the default, i.e. the
-        tool loop), none with `off`. A round's own blocks are not in its
-        own prompt, which is why only finished rounds count.
+        every *earlier* round the turn's window keeps — all of them with
+        `all`, only the same turn's with `previous-turn` (the default,
+        i.e. the tool loop), none with `off`. A round's own blocks are not
+        in its own prompt, which is why only finished rounds count.
         """
-        if self.passback == "off":
+        policy = self.passback_for(turn)
+        if policy == "off":
             return 0.0
         return sum(
             weight
             for earlier_turn, weight in billed
-            if self.passback == "all" or earlier_turn == turn
+            if policy == "all" or earlier_turn == turn
         )
 
     def feed(self, record, passback=0.0):
@@ -411,7 +436,7 @@ def fold_records(records, session):
     The prompt-side context of the round ending at record `i` is the sum of
     every earlier record's contribution — computed as a running total, so
     one pass over the file is enough — plus the passed-back thinking the
-    window keeps for that round.
+    window keeps for that round (the policy active when its turn started).
     """
     session.prepare(records)
     # Which turn each record belongs to: a turn starts at its `user` record.
@@ -531,6 +556,7 @@ def selftest():
     inflates a later prompt" rule would fail it.
     """
     failures = selftest_blockless() + selftest_passback()
+    failures += selftest_passback_policy()
 
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
@@ -684,14 +710,105 @@ def selftest_passback():
             f"`all` keeps the earlier turn's blocks: {thinking}")
 
     # The session's own settings record decides the default; an explicit
-    # --thinking-passback overrides it.
+    # --thinking-passback overrides it for the whole session.
     recorded = load_lines(PASSBACK_SESSION.splitlines())
-    if recorded.passback != "previous-turn":
+    if (recorded.passback_for(1) != "previous-turn"
+            or recorded.passback_for(2) != "previous-turn"):
         failures.append(
-            f"the settings record's policy must be used: {recorded.passback}")
+            "the settings record's policy must be used: "
+            f"{recorded.passback_by_turn}")
     forced = load_lines(PASSBACK_SESSION.splitlines(), passback="all")
-    if forced.passback != "all":
-        failures.append(f"an explicit policy must win: {forced.passback}")
+    if forced.passback_for(1) != "all" or forced.passback_for(2) != "all":
+        failures.append(
+            f"an explicit policy must win: {forced.passback_for(1)}, "
+            f"{forced.passback_for(2)}")
+
+    return failures
+
+
+def selftest_passback_policy():
+    """The policy active at each turn's start, not the last record's.
+
+    Regression for a review finding: applying the last recorded policy to
+    every round meant appending an `off` settings record without running
+    another prompt rewrote the session's historical Thinking attribution.
+    A settings change now affects only turns that start after it, and a
+    trailing record starts no turn.
+    """
+    lines = PASSBACK_SESSION.splitlines()
+    base = load_lines(lines)
+    failures = []
+
+    # Appending `off` after the last prompt changes nothing.
+    trailing = lines + [
+        '{"type":"settings","settings":{"thinkingPassback":"off"}}'
+    ]
+    after_trailing = load_lines(trailing)
+    for cat in CATEGORIES:
+        if abs(after_trailing.tokens[cat] - base.tokens[cat]) > 1e-6:
+            failures.append(
+                f"trailing settings record changed {cat}: "
+                f"{after_trailing.tokens[cat]:.4f} != {base.tokens[cat]:.4f}")
+
+    # A change inserted after turn 1's first round takes effect at turn
+    # 2's start — not in turn 1's remaining round — and a trailing `all`
+    # record starts no turn. Turn 1 keeps `previous-turn`, turn 2 gets
+    # `off`, which is the same attribution as the unchanged fixture.
+    records = [json.loads(line) for line in lines]
+    first_usage = next(
+        i for i, record in enumerate(records)
+        if record.get("type") == "usage"
+        and record.get("promptTokens") == 1000
+    )
+    records.insert(first_usage + 1, {
+        "type": "settings",
+        "settings": {"thinkingPassback": "off"},
+    })
+    records.append({
+        "type": "settings",
+        "settings": {"thinkingPassback": "all"},
+    })
+    changed_lines = [json.dumps(record) for record in records]
+    changed = load_lines(changed_lines)
+    for cat in CATEGORIES:
+        if abs(changed.tokens[cat] - base.tokens[cat]) > 1e-6:
+            failures.append(
+                f"mid-turn/trailing settings changed {cat}: "
+                f"{changed.tokens[cat]:.4f} != {base.tokens[cat]:.4f}")
+
+    # A change recorded before turn 2's `user` record takes effect for
+    # turn 2: its prompt now carries both earlier blocks (`all`), while
+    # turn 1 keeps the policy it started under. On this fixture that is
+    # the same attribution as overriding `all` for the whole session,
+    # because `all` and `previous-turn` agree within a turn.
+    turn2 = [i for i, record in enumerate(records)
+             if record.get("type") == "user"][1]
+    before_turn2 = records[:turn2] + [{
+        "type": "settings",
+        "settings": {"thinkingPassback": "all"},
+    }] + records[turn2:]
+    changed_before_turn2 = load_lines(
+        [json.dumps(record) for record in before_turn2])
+    want_all = load_lines(lines, passback="all")
+    for cat in CATEGORIES:
+        if abs(changed_before_turn2.tokens[cat] - want_all.tokens[cat]) > 1e-6:
+            failures.append(
+                f"settings before turn 2 did not apply to turn 2 {cat}: "
+                f"{changed_before_turn2.tokens[cat]:.4f} != "
+                f"{want_all.tokens[cat]:.4f}")
+    if not changed_before_turn2.tokens["thinking"] > base.tokens["thinking"]:
+        failures.append(
+            "turn 2's `all` window must carry the earlier turn's blocks")
+
+    # The explicit command-line override still applies to every turn,
+    # regardless of the session's per-turn settings records.
+    forced = load_lines(changed_lines, passback="all")
+    plain_forced = load_lines(lines, passback="all")
+    for cat in CATEGORIES:
+        if abs(forced.tokens[cat] - plain_forced.tokens[cat]) > 1e-6:
+            failures.append(
+                f"explicit override was not whole-session {cat}: "
+                f"{forced.tokens[cat]:.4f} != {plain_forced.tokens[cat]:.4f}")
 
     return failures
 
@@ -716,9 +833,9 @@ def main(argv):
         choices=PASSBACK_POLICIES,
         metavar="POLICY",
         help=(
-            "attribute passed-back reasoning as if this window were in "
-            "effect (off | previous-turn | all); by default the policy "
-            "recorded in the session's settings is used"
+            "attribute passed-back reasoning for the whole session as if "
+            "this window were in effect (off | previous-turn | all); by "
+            "default each turn uses the policy active when it started"
         ),
     )
     parser.add_argument(

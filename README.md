@@ -488,9 +488,12 @@ characters are converted to the same character-equivalent units the other
 rows use (0.15 × 4.49 ≈ 0.67), so the shares stay comparable.
 
 How much reaches a prompt is the [`thinking_passback`](#settings-toml)
-window, read from the session's own `settings` records. The default,
-`previous-turn`, keeps the current turn's rounds — the tool loop — and
-drops earlier turns'. Measured over the maintainer's own saved sessions
+window, read from the session's own `settings` records. Each turn uses the
+window that was in effect when it started, so a mid-session change (or a
+trailing settings record with no prompt after it) affects only turns that
+start after it. The default, `previous-turn`, keeps the current turn's
+rounds — the tool loop — and drops earlier turns'. Measured over the
+maintainer's own saved sessions
 (73.3M prompt tokens), replaying the passback arithmetic at the measured
 rates gives, per policy:
 
@@ -516,8 +519,8 @@ passed-back prefix (the marginal cost is cache-read priced), and Anthropic
 filters and bills only the blocks it keeps, so over-sending there is free.
 DeepInfra/DeepSeek have no server-side filter: what you send is what you
 pay for, which is why `thinking_passback = "off"` exists.
-`--thinking-passback off|previous-turn|all` re-attributes the report as a
-"what if" without re-running anything.
+`--thinking-passback off|previous-turn|all` re-attributes the whole report
+as a "what if" without re-running anything.
 
 Shares are by characters, not tokens, so a category row is an estimate.
 The rows always add up to the billed usage exactly, so the **Total** is

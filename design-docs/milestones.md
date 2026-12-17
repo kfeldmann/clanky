@@ -2490,6 +2490,15 @@ user-supplied value the project invariants say to pass through, not correct.
      records that the client owns the window and that a run inside one
      message is never trimmed.
 
+   Later fix (code review): `session-cost.py` applied the last recorded
+   passback policy to every round, so appending an `off` settings record
+   without running another prompt rewrote the report's historical Thinking
+   allocation. Each turn now uses the policy active when it started (a
+   settings record affects only later turns; a trailing record starts no
+   turn), while `--thinking-passback` still overrides every turn for a
+   whole-session "what if". `selftest_passback_policy` pins the trailing
+   and mid-turn-change cases plus the whole-session override.
+
 1. **[x] Capture the signature (both transports).** `AnthropicBlock` gains
    `signature: Option<String>` and `data: Option<String>` (the
    `redacted_thinking` payload); `StreamDelta` gains `signature:
